@@ -87,7 +87,7 @@ def single_origin_forecast(
         y_pred = fitted_result.predict(**predict_kwargs)
         mu = np.asarray(y_pred).reshape(-1)
 
-        var_kwargs = {'fh': fh}0
+        var_kwargs = {'fh': fh}
         if exog is not None:
             var_kwargs['X'] = exog
 

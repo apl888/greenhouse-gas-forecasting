@@ -42,17 +42,50 @@ def single_origin_forecast(
     """
 
     n_forecast = len(forecast_index)
+    
+    # Validate forecast index.
+    if not isinstance(forecast_index, pd.DatetimeIndex):
+        raise TypeError('forecast_index must be a pandas DatetimeIndex.')
+
+    if not forecast_index.is_unique:
+        raise ValueError('Forecast dates must be unique.')
+
+    if not forecast_index.is_monotonic_increasing:
+        raise ValueError('Forecast dates must be in chronological order.')
 
     if n_forecast == 0:
         raise ValueError('Forecast index cannot be empty.')
 
     if not 0 < target_coverage < 1:
         raise ValueError('target_coverage must be between 0 and 1.')
+    
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValueError('model_name must be a non-empty string.')
 
-    if exog is not None and len(exog) != n_forecast:
-        raise ValueError(
-            'Exogenous variables must match the forecast horizon.'
-        )
+    # Validate future exogenous variables.
+    if exog is not None:
+
+        if len(exog) != n_forecast:
+            raise ValueError(
+                'Exogenous variables must match the forecast horizon.'
+            )
+
+        if not isinstance(exog, (pd.DataFrame, pd.Series, np.ndarray)):
+            raise TypeError(
+                'exog must be a pandas DataFrame, Series, NumPy array, or None.'
+            )
+
+        if not np.isfinite(np.asarray(exog, dtype=float)).all():
+            raise ValueError(
+                'Exogenous variables contain non-finite values.'
+            )
+
+        if isinstance(exog, (pd.DataFrame, pd.Series)):
+            if not exog.index.equals(forecast_index):
+                raise ValueError(
+                    'Exogenous-variable index must match forecast_index '
+                    'in the same order.'
+                )
 
     # Generate point forecasts and predictive variances
 
@@ -71,12 +104,19 @@ def single_origin_forecast(
         # Extract predictive variance
         if hasattr(fc, 'var_pred_mean'):
             variance = np.asarray(fc.var_pred_mean).reshape(-1)
-        else:
+        
+        elif hasattr(fc, 'se_mean'):
             sigma_native = np.asarray(fc.se_mean).reshape(-1)
             variance = sigma_native ** 2
 
+        else:
+            raise AttributeError(
+                'Forecast result does not provide predictive variance '
+                'or standard errors.'
+            )
+
     # Sktime-style models
-    elif hasattr(fitted_result, "predict"):
+    elif hasattr(fitted_result, 'predict') and hasattr(fitted_result, 'predict_var'):
 
         fh = np.arange(1, n_forecast + 1)
 
@@ -85,36 +125,46 @@ def single_origin_forecast(
             predict_kwargs['X'] = exog
 
         y_pred = fitted_result.predict(**predict_kwargs)
+        pred_var = fitted_result.predict_var(**predict_kwargs)
+
         mu = np.asarray(y_pred).reshape(-1)
-
-        var_kwargs = {'fh': fh}
-        if exog is not None:
-            var_kwargs['X'] = exog
-
-        pred_var = fitted_result.predict_var(**var_kwargs)
         variance = np.asarray(pred_var).reshape(-1)
 
     else:
         raise TypeError(
-            f"Unsupported forecasting object: "
-            f"{type(fitted_result).__name__}"
+            f"Unsupported forecasting object: {type(fitted_result).__name__}. "
+            "Expected a statsmodels result with get_forecast() or a "
+            "sktime forecaster with predict() and predict_var()."
         )
 
-    # Validate forecast output
+    # Validate forecast output dimensions and values.
+
+    mu = np.asarray(mu).reshape(-1)
+    variance = np.asarray(variance).reshape(-1)
 
     if len(mu) != n_forecast or len(variance) != n_forecast:
         raise ValueError(
             'Forecast output length does not match forecast horizon.'
         )
 
-    if not np.all(np.isfinite(mu)):
+    if not np.isfinite(mu).all():
         raise ValueError('Non-finite point forecasts detected.')
 
-    if not np.all(np.isfinite(variance)):
+    if not np.isfinite(variance).all():
         raise ValueError('Non-finite predictive variances detected.')
 
-    # Protect against small negative numerical values
-    variance = np.maximum(variance, 0)
+    # Validate predictive variances.
+    # Allow only tiny negative values attributable to numerical precision.
+
+    variance_tol = 1e-10
+
+    if np.any(variance < -variance_tol):
+        raise ValueError(
+            'Substantially negative predictive variances detected.'
+        )
+
+    # Correct tiny negative numerical values to zero.
+    variance = np.where(variance < 0, 0.0, variance)
 
     sigma = np.sqrt(variance)
 
@@ -125,17 +175,27 @@ def single_origin_forecast(
 
     lower = mu - z_value * sigma
     upper = mu + z_value * sigma
+    
+    # Validate prediction intervals.
+    if not (
+        np.isfinite(lower).all()
+        and np.isfinite(upper).all()
+        and (lower < upper).all()
+    ):
+        raise ValueError('Invalid prediction intervals detected.')
 
     # Construct forecast dataframe
+    
+    suffix = int(round(target_coverage * 100))
 
     forecast_df = pd.DataFrame({
-        'date'    : forecast_index,
-        'horizon' : np.arange(1, n_forecast + 1),
-        'mu'      : mu,
-        'sigma'   : sigma,
-        'lower_95': lower,
-        'upper_95': upper,
-        'model'   : model_name,
+        'date'           : forecast_index,
+        'horizon'        : np.arange(1, n_forecast + 1),
+        'mu'             : mu,
+        'sigma'          : sigma,
+        f'lower_{suffix}': lower,
+        f'upper_{suffix}': upper,
+        'model'          : model_name,
     })
 
     return forecast_df
@@ -293,12 +353,47 @@ def evaluate_forecasts(
     interval_summary_df : pd.DataFrame
         Probabilistic metrics for forecasts with predictive standard deviations.
     """
+    # validate forecast object
+    if not isinstance(forecast_df, pd.DataFrame):
+        raise TypeError('forecast_df must be a pandas DataFrame.')
+
+    if not isinstance(test_series, pd.Series):
+        raise TypeError('test_series must be a pandas Series.')
+    
+    if forecast_df.empty:
+        raise ValueError('forecast_df cannot be empty.')
+
+    if test_series.empty:
+        raise ValueError('test_series cannot be empty.')
 
     required_cols = {'date', 'horizon', 'mu', 'model'}
 
     missing_cols = required_cols.difference(forecast_df.columns)
     if missing_cols:
         raise ValueError(f"Missing forecast columns: {missing_cols}")
+    
+    # Validate forecast date column.
+    if not pd.api.types.is_datetime64_any_dtype(forecast_df['date']):
+        raise TypeError(
+            "Forecast 'date' column must contain datetime values."
+        )
+
+    if forecast_df['date'].isna().any():
+        raise ValueError('Forecast dates cannot contain missing values.')
+    
+    # Validate model identity
+    if forecast_df['model'].isna().any():
+        raise ValueError('Forecast model names cannot be missing.')
+
+    if not forecast_df['model'].map(
+        lambda name: isinstance(name, str) and bool(name.strip())
+    ).all():
+        raise ValueError('Forecast model names must be non-empty strings.')
+
+    if forecast_df['model'].nunique() != 1:
+        raise ValueError(
+            'forecast_df must contain forecasts from exactly one model.'
+        )
 
     has_uncertainty = 'sigma' in forecast_df.columns
 
@@ -307,6 +402,9 @@ def evaluate_forecasts(
 
     if test_series.index.duplicated().any():
         raise ValueError("Test-series dates must be unique.")
+    
+    if not isinstance(test_series.index, pd.DatetimeIndex):
+        raise TypeError('test_series must have a DatetimeIndex.')
 
     if len(forecast_df) != len(test_series):
         raise ValueError(
@@ -324,53 +422,108 @@ def evaluate_forecasts(
         )
 
     # Validate requested coverage levels.
-    if not coverages or any(not 0 < c < 1 for c in coverages):
-        raise ValueError("Coverage levels must be between 0 and 1.")
+    if not isinstance(coverages, (tuple, list, np.ndarray)):
+        raise TypeError(
+            'coverages must be a tuple, list, or NumPy array.'
+        )
+
+    if len(coverages) == 0:
+        raise ValueError('At least one coverage level must be provided.')
+
+    if not all(
+        isinstance(c, (int, float, np.integer, np.floating))
+        and np.isfinite(c)
+        and 0 < c < 1
+        for c in coverages
+    ):
+        raise ValueError(
+            'Coverage levels must be finite numeric values between 0 and 1.'
+        )
 
     if len(set(coverages)) != len(coverages):
-        raise ValueError("Coverage levels must be unique.")
+        raise ValueError('Coverage levels must be unique.')
+    
+    # Ensure coverage levels generate unique column suffixes.
+    suffixes = [int(round(c * 100)) for c in coverages]
+
+    if len(set(suffixes)) != len(suffixes):
+        raise ValueError(
+            'Coverage levels must generate unique integer percentage suffixes.'
+        )
 
     # Add observed values to the forecast DataFrame.
-    observed = (
-        test_series.rename('y_true')
-        .rename_axis('date')
-        .reset_index()
-    )
+    evaluated_df = forecast_df.copy()
+    evaluated_df['y_true'] = test_series.to_numpy()
 
-    evaluated_df = forecast_df.merge(
-        observed,
-        on='date',
-        how='left',
-        validate='one_to_one',
-        indicator=True
-    )
+    # Validate numeric forecast values.
+    # Forecast means and horizons
+    numeric_cols = ['mu', 'horizon']
 
-    if (evaluated_df['_merge'] != 'both').any():
-        raise ValueError("Some forecast dates do not match test-series dates.")
-
-    evaluated_df = evaluated_df.drop(columns='_merge')
-
-    # Check forecast values.
-    numeric_cols = ['mu', 'y_true']
-
+    # Include predictive standard deviations when available
     if has_uncertainty:
         numeric_cols.append('sigma')
 
-    if not np.isfinite(evaluated_df[numeric_cols].to_numpy()).all():
-        raise ValueError("Forecast or observed values contain non-finite values.")
+    for col in numeric_cols:
+        if not pd.api.types.is_numeric_dtype(forecast_df[col]):
+            raise TypeError(f"Forecast column '{col}' must be numeric.")
 
-    if has_uncertainty and (evaluated_df['sigma'] <= 0).any():
-        raise ValueError("All predictive standard deviations must be positive.")
+    # Observed values
+    if not pd.api.types.is_numeric_dtype(test_series):
+        raise TypeError('test_series must contain numeric values.')
+    
+    if forecast_df[numeric_cols].isna().any().any():
+        raise ValueError('Forecast values contain missing values.')
 
-    if not evaluated_df['horizon'].between(1, 105).all():
-        raise ValueError("Forecast horizons must be between 1 and 105.")
+    if test_series.isna().any():
+        raise ValueError('Observed values contain missing values.')
 
-    evaluated_df = evaluated_df.sort_values('horizon').reset_index(drop=True)
+    # Check for non-finite values
+    if not np.isfinite(
+        forecast_df[numeric_cols].to_numpy(dtype=float)
+    ).all():
+        raise ValueError('Forecast values contain non-finite values.')
+
+    if not np.isfinite(test_series.to_numpy(dtype=float)).all():
+        raise ValueError('Observed values contain non-finite values.')
+
+    # Predictive standard deviations must be positive
+    if has_uncertainty and (forecast_df['sigma'] <= 0).any():
+        raise ValueError(
+            'All predictive standard deviations must be positive.'
+        )
+
+    # Validate forecast horizons.
+    horizons = evaluated_df['horizon']
+
+    if not (horizons > 0).all():
+        raise ValueError('Forecast horizons must be positive.')
+
+    if not pd.api.types.is_integer_dtype(horizons):
+        raise TypeError('Forecast horizons must contain integers.')
+
+    if horizons.duplicated().any():
+        raise ValueError('Forecast horizons must be unique.')
+
+    if not horizons.is_monotonic_increasing:
+        raise ValueError('Forecast horizons must be in chronological order.')
+    
+    if not np.array_equal(
+        horizons.to_numpy(),
+        np.arange(1, len(horizons) + 1)
+    ):
+        raise ValueError(
+            'Forecast horizons must be consecutive integers starting at 1.'
+        )
 
     # Point forecast errors: positive values indicate underprediction.
     evaluated_df['error'] = evaluated_df['y_true'] - evaluated_df['mu']
     evaluated_df['absolute_error'] = evaluated_df['error'].abs()
     evaluated_df['squared_error'] = evaluated_df['error'] ** 2
+    
+    if not np.isfinite(
+        evaluated_df[['error', 'absolute_error', 'squared_error']].to_numpy()
+    ).all():
+        raise ValueError('Non-finite point-forecast metrics detected.')
 
     # Calculate Gaussian CRPS when predictive standard deviations are available.
     if has_uncertainty:
@@ -381,12 +534,19 @@ def evaluate_forecasts(
             + 2 * norm.pdf(z)
             - 1 / np.sqrt(np.pi)
         )
+    
+        # check that CRPS is not negative
+        if not np.isfinite(evaluated_df['crps']).all():
+            raise ValueError('Non-finite CRPS values detected.')
+
+        if (evaluated_df['crps'] < 0).any():
+            raise ValueError('Negative CRPS values detected.')
 
     # Group forecasts by lead time.
     evaluated_df['horizon_group'] = pd.cut(
         evaluated_df['horizon'],
-        bins=[0, 13, 26, 52, 105],
-        labels=['1–13', '14–26', '27–52', '53–105']
+        bins=[0, 13, 26, 52, np.inf],
+        labels=['1-13', '14-26', '27-52', '53+']
     )
 
     # Helper for calculating summary metrics.
@@ -403,7 +563,7 @@ def evaluate_forecasts(
     def get_groups():
         groups = [('Overall', evaluated_df)]
 
-        for group_label in ['1–13', '14–26', '27–52', '53–105']:
+        for group_label in ['1-13', '14-26', '27-52', '53+']:
             group = evaluated_df[
                 evaluated_df['horizon_group'] == group_label
             ]
@@ -433,11 +593,11 @@ def evaluate_forecasts(
 
         suffix = int(round(coverage * 100))
 
-        lower_col = f'lower_{suffix}'
-        upper_col = f'upper_{suffix}'
+        lower_col   = f'lower_{suffix}'
+        upper_col   = f'upper_{suffix}'
         covered_col = f'covered_{suffix}'
-        width_col = f'interval_width_{suffix}'
-        score_col = f'interval_score_{suffix}'
+        width_col   = f'interval_width_{suffix}'
+        score_col   = f'interval_score_{suffix}'
 
         evaluated_df[lower_col] = (
             evaluated_df['mu'] - z_value * evaluated_df['sigma']
@@ -476,17 +636,20 @@ def evaluate_forecasts(
             + (2 / alpha)
             * (evaluated_df['y_true'] - evaluated_df[upper_col]).clip(lower=0)
         )
+        
+        if not np.isfinite(evaluated_df[score_col]).all():
+            raise ValueError(f"Non-finite interval scores detected at {suffix}% coverage.")
 
         # Summarize interval performance overall and by horizon group.
         for group_label, group in get_groups():
 
             interval_rows.append({
-                'model': group['model'].iloc[0],
-                'horizon_group': group_label,
-                'coverage_level': suffix,
-                'n_forecasts': len(group),
-                'mean_crps': group['crps'].mean(),
-                'coverage': group[covered_col].mean(),
+                'model'              : group['model'].iloc[0],
+                'horizon_group'      : group_label,
+                'coverage_level'     : coverage,
+                'n_forecasts'        : len(group),
+                'mean_crps'          : group['crps'].mean(),
+                'coverage'           : group[covered_col].mean(),
                 'mean_interval_width': group[width_col].mean(),
                 'mean_interval_score': group[score_col].mean()
             })
@@ -499,108 +662,189 @@ def evaluate_forecasts(
 # sanity check for refitting model on full series
 # ---------------------------------------------------------
 
-def sanity_check_refit(result, full_series, model_name, prior_good_params=None):
-    print(f"\n{'='*50}\nSanity check: {model_name} refit on {full_series.index[0].date()} "
-          f"to {full_series.index[-1].date()}\n{'='*50}")
+def sanity_check_refit(
+    result, 
+    full_series, 
+    model_name
+    ):
+        """
+        Perform basic sanity checks on a refitted forecasting model.
 
-    issues = []
+        Checks the optimizer convergence status and validates the input
+        time series for numeric, finite observations and a unique,
+        chronological weekly DatetimeIndex.
 
-    # Convergence flag
-    if hasattr(result, 'mle_retvals'):
-        converged = result.mle_retvals.get('converged', True)
-        if not converged:
-            issues.append("Optimizer did not converge")
+        Parameters
+        ----------
+        result : statsmodels results object
+            Fitted model results. The function checks the optimizer
+            convergence status using the `mle_retvals` attribute.
+        full_series : pandas.Series
+            Complete weekly time series used to fit the model. Must
+            contain at least two finite numeric observations and have
+            a unique, chronological DatetimeIndex with seven-day
+            intervals.
+        model_name : str
+            Name of the fitted model, used in the diagnostic output.
 
-    # standard errors implausibly large relative to coefficients
-    se, coef = result.bse, result.params
-    if (se > np.abs(coef) * 2).any():
-        bad = coef.index[se > np.abs(coef) * 2].tolist()
-        issues.append(f"Standard errors implausibly large for: {bad}, likely non-convergence")
+        Returns
+        -------
+        bool
+            True if optimizer convergence is explicitly reported as
+            successful and the weekly index passes validation.
+            False if convergence information is unavailable or
+            unsuccessful, or if a non-weekly gap is detected.
 
-    # large jump from last known good fit, if provided
-    if prior_good_params is not None:
-        common = coef.index.intersection(prior_good_params.index)
-        pct_change = np.abs((coef[common] - prior_good_params[common]) / prior_good_params[common]) * 100
-        if (pct_change > 100).any():
-            bad = pct_change.index[pct_change > 100].tolist()
-            issues.append(f"Large jump (>100%) from prior fit for: {bad}, verify convergence")
+        Raises
+        ------
+        TypeError
+            If `full_series` is not a pandas Series, its index is not
+            a DatetimeIndex, or its values are not numeric.
+        ValueError
+            If `full_series` is empty, contains fewer than two
+            observations, contains non-finite values, has duplicate
+            dates, or is not chronologically ordered.
 
-    # Residual autocorrelation — should still be white noise
-    lb = acorr_ljungbox(result.resid.dropna(), lags=[52], return_df=True)
-    if lb['lb_pvalue'].iloc[0] < 0.01:
-        issues.append(f"Ljung-Box p={lb['lb_pvalue'].iloc[0]:.4f}, residual structure detected")
+        Notes
+        -----
+        This function performs basic refit and time-index checks.
+        It does not assess residual autocorrelation, parameter
+        stability, forecast accuracy, or predictive uncertainty.
+        Those diagnostics are evaluated separately.
+        """
+        # validate full series
+        if not isinstance(full_series, pd.Series):
+            raise TypeError('full_series must be a pandas Series.')
 
-    # Boundary/frequency sanity — the exact bug you hit earlier!
-    gap = full_series.index.to_series().diff().dropna()
-    if not (gap == pd.Timedelta('7 days')).all():
-        issues.append("Non-weekly gap detected in series index")
+        if full_series.empty:
+            raise ValueError('full_series must not be empty.')
+        
+        if len(full_series) < 2:
+            raise ValueError('full_series must contain at least two observations.')
+        
+        # DatetimeIndex check
+        if not isinstance(full_series.index, pd.DatetimeIndex):
+            raise TypeError('full_series must have a DatetimeIndex.')
+        
+        # validate the series values
+        if not pd.api.types.is_numeric_dtype(full_series):
+            raise TypeError('full_series must contain numeric values.')
 
-    # Plausible value range
-    if full_series.iloc[-1] < full_series.iloc[-53] * 0.9:
-        issues.append("Most recent value implausibly lower than 1 year ago")
+        if not np.isfinite(full_series.to_numpy(dtype=float)).all():
+            raise ValueError('full_series contains non-finite values.')
+        
+        print(f"\n{'='*50}\nSanity check: {model_name} refit on {full_series.index[0].date()} "
+            f"to {full_series.index[-1].date()}\n{'='*50}")
 
-    if issues:
-        print("⚠ ISSUES FOUND:")
-        for i in issues:
-            print(f"  - {i}")
-    else:
-        print("✓ No issues detected — refit looks consistent with prior years")
+        issues = []
 
-    return len(issues) == 0
+        # Validate optimizer convergence.
+        if not hasattr(result, 'mle_retvals'):
+            issues.append('Optimizer convergence information is unavailable.')
+        else:
+            converged = result.mle_retvals.get('converged')
+
+            if not isinstance(converged, (bool, np.bool_)) or not converged:
+                issues.append('Optimizer did not report successful convergence.')
+
+        # Validate weekly time-series index.
+        if not full_series.index.is_unique:
+            raise ValueError('full_series index must contain unique dates.')
+
+        if not full_series.index.is_monotonic_increasing:
+            raise ValueError('full_series index must be chronological.')
+
+        gap = full_series.index.to_series().diff().dropna()
+
+        if not (gap == pd.Timedelta(days=7)).all():
+            issues.append('Non-weekly gap detected in series index.')
+
+        if issues:
+            print("⚠ ISSUES FOUND:")
+            for i in issues:
+                print(f"  - {i}")
+        else:
+            print("✓ No issues detected — convergence and weekly-index checks passed.")
+
+        return len(issues) == 0
 
 # example usage:
-
-# prior_good_params = fitted_models['UCM'].params
 
 # ucm_check_refit = sanity_check_refit(
     # model_fits_full_series['UCM'], 
     # full_series, 
-    # 'UCM',
-    # prior_good_params=prior_good_params
+    # 'UCM'
     # )
 
-# ---------------------------------------------------------
-# fit model on full series, diagnose, and sanity check
-# ---------------------------------------------------------
-
-def fit_final_model(model, start_params=None, prior_good_params=None):
-    """
-    Fit a single model (e.g. UC, SARIMA) with a two-stage optimizer polish 
-    (lbfgs, then powell) and a basic convergence sanity check. Intended 
-    for one-off final fits (e.g. the full-series operational refit).  NOT 
-    for use inside rolling_crps / rolling_origin_evaluation loops, where the 
-    added cost of a two-stage fit across thousands of folds would be prohibitive
-    and unnecessary.  
-    """
-    res1 = model.fit(start_params=start_params, method='lbfgs', maxiter=2000, disp=False)
-    res2 = model.fit(start_params=start_params, method='powell', maxiter=1000, disp=False)
-
-    se, coef = res2.bse, res2.params
-    if (se > np.abs(coef) * 2).any():
-        print("Warning: standard errors implausibly large. Fit may not have converged.")
-    if prior_good_params is not None:
-        common = coef.index.intersection(prior_good_params.index)
-        pct_change = np.abs((coef[common] - prior_good_params[common]) / prior_good_params[common]) * 100
-        if (pct_change > 100).any():
-            print(f"Warning: large parameter jump from prior fit: {pct_change[pct_change > 100].to_dict()}")
-
-    return res2        
 
 def fit_and_check_full_series(
     name, 
     model_spec_dict, 
     model_class, 
-    prior_good_params,
+    start_params,
     full_series
 ):
+    """
+    Fit a forecasting model to the full historical time series and
+    perform basic model and residual diagnostics.
+
+    The fitted model is intended for generating operational forecasts
+    beyond the end of the available historical data.
+
+    Parameters
+    ----------
+    name : str
+        Name of the model, used in diagnostic output.
+    model_spec_dict : dict
+        Dictionary of model specification parameters passed to
+        the model constructor.
+    model_class : callable
+        Forecasting model class used to instantiate the model.
+    start_params : array-like or pandas.Series
+        Initial parameter estimates supplied to the optimizer.
+        Typically obtained from the corresponding model fitted
+        on the historical training data.
+    full_series : pandas.Series
+        Complete historical time series used to fit the model.
+        Must contain finite numeric observations with a valid
+        weekly DatetimeIndex.
+
+    Returns
+    -------
+    result : statsmodels results object
+        Fitted model results estimated using the full historical
+        series.
+    diag : dict or other diagnostic results
+        Results returned by residual_diagnostics(), including
+        applicable residual diagnostic statistics.
+    ok : bool
+        True if the refit passes the convergence and weekly-index
+        checks performed by sanity_check_refit(); False otherwise.
+
+    Notes
+    -----
+    Residual diagnostics are performed on historical in-sample
+    residuals, not on future forecast errors.
+
+    The returned model can subsequently be used to generate
+    forecasts and native prediction intervals for unobserved
+    future observations.
+
+    A successful sanity check does not guarantee good forecasting
+    performance or well-calibrated prediction intervals. Those
+    properties must be assessed separately using held-out data.
+    """
+    
     model = model_class(
         full_series, 
         **model_spec_dict
     )
-    result = fit_final_model(
-        model, 
-        start_params=prior_good_params, 
-        prior_good_params=prior_good_params
+    result = model.fit(
+        start_params=start_params,
+        method='lbfgs',
+        maxiter=2000,
+        disp=False,
+        optim_score='approx'
     )
 
     print(f"\n{name} Results Summary Table")
@@ -615,8 +859,7 @@ def fit_and_check_full_series(
     ok = sanity_check_refit(
         result,
         full_series,
-        name,
-        prior_good_params=prior_good_params
+        name
     )
 
     return result, diag, ok
@@ -625,6 +868,8 @@ def fit_and_check_full_series(
 # ---------------------------------------------------------
 # final operational forecast following model fit on full series
 # ---------------------------------------------------------
+
+# NOTE: to be used when intervals are calibrated via variance scaling, API, etc.  
 
 def operational_forecast(
     name, 

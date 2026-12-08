@@ -333,7 +333,7 @@ def pit_gaussian(y, mu, sigma):
     return norm.cdf(z) 
 
 # =========================================================
-# 1. Mean model fitting (Abstraction layer)
+# 1. Mean model fitting
 # =========================================================
 
 def fit_mean_model(y, 

@@ -664,7 +664,7 @@ def evaluate_forecasts(
 
 def sanity_check_refit(
     result, 
-    full_series, 
+    series, 
     model_name
     ):
         """
@@ -713,28 +713,28 @@ def sanity_check_refit(
         Those diagnostics are evaluated separately.
         """
         # validate full series
-        if not isinstance(full_series, pd.Series):
-            raise TypeError('full_series must be a pandas Series.')
+        if not isinstance(series, pd.Series):
+            raise TypeError('series must be a pandas Series.')
 
-        if full_series.empty:
-            raise ValueError('full_series must not be empty.')
+        if series.empty:
+            raise ValueError('series must not be empty.')
         
-        if len(full_series) < 2:
-            raise ValueError('full_series must contain at least two observations.')
+        if len(series) < 2:
+            raise ValueError('series must contain at least two observations.')
         
         # DatetimeIndex check
-        if not isinstance(full_series.index, pd.DatetimeIndex):
-            raise TypeError('full_series must have a DatetimeIndex.')
+        if not isinstance(series.index, pd.DatetimeIndex):
+            raise TypeError('series must have a DatetimeIndex.')
         
         # validate the series values
-        if not pd.api.types.is_numeric_dtype(full_series):
-            raise TypeError('full_series must contain numeric values.')
+        if not pd.api.types.is_numeric_dtype(series):
+            raise TypeError('series must contain numeric values.')
 
-        if not np.isfinite(full_series.to_numpy(dtype=float)).all():
-            raise ValueError('full_series contains non-finite values.')
+        if not np.isfinite(series.to_numpy(dtype=float)).all():
+            raise ValueError('series contains non-finite values.')
         
-        print(f"\n{'='*50}\nSanity check: {model_name} refit on {full_series.index[0].date()} "
-            f"to {full_series.index[-1].date()}\n{'='*50}")
+        print(f"\n{'='*50}\nSanity check: {model_name} refit on {series.index[0].date()} "
+            f"to {series.index[-1].date()}\n{'='*50}")
 
         issues = []
 
@@ -748,13 +748,13 @@ def sanity_check_refit(
                 issues.append('Optimizer did not report successful convergence.')
 
         # Validate weekly time-series index.
-        if not full_series.index.is_unique:
-            raise ValueError('full_series index must contain unique dates.')
+        if not series.index.is_unique:
+            raise ValueError('series index must contain unique dates.')
 
-        if not full_series.index.is_monotonic_increasing:
-            raise ValueError('full_series index must be chronological.')
+        if not series.index.is_monotonic_increasing:
+            raise ValueError('series index must be chronological.')
 
-        gap = full_series.index.to_series().diff().dropna()
+        gap = series.index.to_series().diff().dropna()
 
         if not (gap == pd.Timedelta(days=7)).all():
             issues.append('Non-weekly gap detected in series index.')
@@ -852,7 +852,7 @@ def fit_and_check_full_series(
     diag = residual_diagnostics(
         result.resid,
         burnin=52,
-        title=f'{name} - full series',
+        title=f"{name} - full series",
         plot=True,
         return_results=True
     )

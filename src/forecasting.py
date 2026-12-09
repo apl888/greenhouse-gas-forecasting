@@ -662,7 +662,7 @@ def evaluate_forecasts(
 # sanity check for refitting model on full series
 # ---------------------------------------------------------
 
-def sanity_check_refit(
+def sanity_check_model_fit(
     result, 
     series, 
     model_name
@@ -770,7 +770,7 @@ def sanity_check_refit(
 
 # example usage:
 
-# ucm_check_refit = sanity_check_refit(
+# ucm_check_refit = sanity_check_model_fit(
     # model_fits_full_series['UCM'], 
     # full_series, 
     # 'UCM'

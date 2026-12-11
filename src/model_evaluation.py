@@ -55,7 +55,7 @@ from scipy.stats import norm
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-if not logger.hasHandlers:
+if not logger.hasHandlers():
     handler = logging.StreamHandler()
     formatter = logging.Formatter(
         "%(asctime)s - %(levelname)s - %(message)s"
@@ -1027,8 +1027,8 @@ def rolling_origin_evaluation(
 
                 y_naive = naive_fcst[h - 1]
 
-                err = y_pred - y_true
-                naive_err = y_naive - y_true
+                err = y_true - y_pred
+                naive_err = y_true - y_naive
 
                 # debug – first successful error only
                 if verbose and len(records) == 0:
@@ -1494,11 +1494,11 @@ def diebold_mariano_test(
     """
     Test for equal predictive accuracy.
 
-    Modified Diebold–Mariano test following Harvey et al. (1997).
+    Modified Diebold-Mariano test following Harvey et al. (1997).
 
     Uses:
     - squared-error loss,
-    - a Newey–West HAC variance estimator with a Bartlett kernel,
+    - a Newey-West HAC variance estimator with a Bartlett kernel,
     - adaptive bandwidth selection,
     - Harvey et al. small-sample correction when applicable,
     - numerical safeguards for small samples and near-singular variance estimates.

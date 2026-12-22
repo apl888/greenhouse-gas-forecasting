@@ -339,10 +339,31 @@ def single_origin_forecast(
 def evaluate_forecasts(
     forecast_df,
     test_series,
-    coverages=(0.80, 0.90, 0.95)
+    coverages=(0.80, 0.90, 0.95),
+    require_consecutive_horizons=True
 ):
     """
     Evaluate a single-origin forecast against observed test data.
+    
+    Parameters
+    ----------
+    forecast_df : pd.DataFrame
+        Single-origin forecasts with dates, horizons, forecast
+        means, model identity, and optional predictive
+        standard deviations.
+
+    test_series : pd.Series
+        Observed test values indexed by forecast date.
+
+    coverages : tuple, default=(0.80, 0.90, 0.95)
+        Nominal prediction interval coverage levels.
+
+    require_consecutive_horizons : bool, default=True
+        If True, require forecast horizons to be consecutive
+        integers starting at 1. If False, permit subsets of
+        forecast horizons, such as forecasts corresponding
+        only to measured observations. Original forecast
+        lead times must be preserved.
 
     Returns
     -------
@@ -353,7 +374,7 @@ def evaluate_forecasts(
     interval_summary_df : pd.DataFrame
         Probabilistic metrics for forecasts with predictive standard deviations.
     """
-    # validate forecast object
+    # Validate forecast object
     if not isinstance(forecast_df, pd.DataFrame):
         raise TypeError('forecast_df must be a pandas DataFrame.')
 
@@ -365,6 +386,12 @@ def evaluate_forecasts(
 
     if test_series.empty:
         raise ValueError('test_series cannot be empty.')
+    
+    # Validate horizon-validation mode.
+    if not isinstance(require_consecutive_horizons, (bool, np.bool_)):
+        raise TypeError(
+            'require_consecutive_horizons must be a Boolean.'
+    )
 
     required_cols = {'date', 'horizon', 'mu', 'model'}
 
@@ -411,14 +438,20 @@ def evaluate_forecasts(
             "Forecast and test series must contain the same number of dates."
         )
         
-    # Validate forecast-date alignment and chronological order.
-    # (checks that the forecast dates match the test-series dates in exactly the same order)
+    # Validate forecast-date alignment.
+    # Forecast dates must match the test-series dates in exactly the same order.
     if not pd.DatetimeIndex(forecast_df['date']).equals(
         test_series.index
     ):
         raise ValueError(
             'Forecast dates must match the test-series index '
             'in the same order.'
+        )
+
+    # Validate chronological ordering of forecast dates.
+    if not forecast_df['date'].is_monotonic_increasing:
+        raise ValueError(
+            'Forecast dates must be in chronological order.'
         )
 
     # Validate requested coverage levels.
@@ -507,12 +540,27 @@ def evaluate_forecasts(
     if not horizons.is_monotonic_increasing:
         raise ValueError('Forecast horizons must be in chronological order.')
     
-    if not np.array_equal(
-        horizons.to_numpy(),
-        np.arange(1, len(horizons) + 1)
-    ):
+    if require_consecutive_horizons:
+        if not np.array_equal(
+            horizons.to_numpy(),
+            np.arange(1, len(horizons) + 1)
+        ):
+            raise ValueError(
+                'Forecast horizons must be consecutive integers starting at 1.'
+            )
+            
+    # Validate consistency between forecast dates and weekly horizons.
+    date_gaps = evaluated_df['date'].diff().iloc[1:]
+    horizon_gaps = horizons.diff().iloc[1:]
+
+    expected_date_gaps = pd.to_timedelta(
+        horizon_gaps * 7,
+        unit='D'
+    )
+
+    if not (date_gaps == expected_date_gaps).all():
         raise ValueError(
-            'Forecast horizons must be consecutive integers starting at 1.'
+            'Forecast date spacing is inconsistent with weekly forecast horizons.'
         )
 
     # Point forecast errors: positive values indicate underprediction.
